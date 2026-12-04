@@ -350,24 +350,24 @@ Feature: remote CLI proxy
     Given the home config file with mode "644" contains:
       """
       {:cli {:remotes {:zane {:url "wss://zanebot.example/cli" :token "${ZANE_TOK}"}
-                       :yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOK}"}}}}
+                       :marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOK}"}}}}
       """
     When isaac remote is run with "nope -- version"
-    Then the stderr contains "unknown remote: nope (configured: yopp, zane)"
+    Then the stderr contains "unknown remote: nope (configured: marigold, zane)"
     And the exit code is 1
 
   Scenario: remote use adds a named remote and keeps the root pointer and other remotes (isaac-hu1n)
     Given the home config file with mode "644" contains:
       """
       {:root "/tmp/user/.isaac"
-       :cli  {:remotes {:yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOK}"}}}}
+       :cli  {:remotes {:marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOK}"}}}}
       """
     When isaac remote is run with "use zane wss://zanebot.example/cli --token-command 'printf zane-secret'"
     Then the exit code is 0
     And the home config file matches:
       """
       {:root "/tmp/user/.isaac"
-       :cli  {:remotes {:yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOK}"}
+       :cli  {:remotes {:marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOK}"}
                         :zane {:url "wss://zanebot.example/cli" :token {:command "printf zane-secret"}}}}}
       """
 
@@ -384,11 +384,11 @@ Feature: remote CLI proxy
     Given the home config file with mode "644" contains:
       """
       {:cli {:remotes {:zane {:url "wss://zanebot.example/cli" :token "${ZANE_TOK}"}
-                       :yopp {:url "wss://yopp.example/cli" :token {:command "printf y"}}}}}
+                       :marigold {:url "wss://marigold.example/cli" :token {:command "printf y"}}}}}
       """
     When isaac remote is run with "list"
     Then the stdout contains "zane  wss://zanebot.example/cli  isaac remote zane -- <command>"
-    And the stdout contains "yopp  wss://yopp.example/cli  isaac remote yopp -- <command>"
+    And the stdout contains "marigold  wss://marigold.example/cli  isaac remote marigold -- <command>"
     And the stdout does not contain "printf y"
     And the exit code is 0
 
@@ -397,14 +397,14 @@ Feature: remote CLI proxy
       """
       {:root "/tmp/user/.isaac" :other 1
        :cli  {:remotes {:zane {:url "wss://zanebot.example/cli" :token "${ZANE_TOK}"}
-                        :yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOK}"}}}}
+                        :marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOK}"}}}}
       """
     When isaac remote is run with "remove zane"
     Then the exit code is 0
     And the home config file matches:
       """
       {:root "/tmp/user/.isaac" :other 1
-       :cli  {:remotes {:yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOK}"}}}}
+       :cli  {:remotes {:marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOK}"}}}}
       """
 
   Scenario: remote status probes a named remote (isaac-hu1n)

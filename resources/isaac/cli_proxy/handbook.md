@@ -36,7 +36,7 @@ legacy single `:cli :remote` token when the URLs match.
 {:root "/Users/me/.isaac"
  :cli {:remotes {:zane {:url "wss://zanebot.example/cli"
                         :token {:command "security find-generic-password -s zanebot-cli-token -w"}}
-                 :yopp {:url "wss://yopp.example/cli" :token "${YOPP_TOKEN}"}}}}
+                 :marigold {:url "wss://marigold.example/cli" :token "${MARIGOLD_TOKEN}"}}}}
 ```
 
 Manage each target independently; `use` and `remove` preserve the root pointer,
@@ -44,10 +44,10 @@ other config keys and other remotes:
 
 ```
 isaac remote use zane wss://zanebot.example/cli --token-command 'security find-generic-password -s zanebot-cli-token -w'
-isaac remote use yopp wss://yopp.example/cli --token-env YOPP_TOKEN
+isaac remote use marigold wss://marigold.example/cli --token-env MARIGOLD_TOKEN
 isaac remote list
 isaac remote status zane
-isaac remote remove yopp
+isaac remote remove marigold
 ```
 
 `use` replaces one name. `--token-command CMD` records the command, not its
