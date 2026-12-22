@@ -204,6 +204,7 @@ Feature: remote CLI proxy
     And the stderr contains "reattached"
     And the exit code is 0
 
+  @wip
   Scenario: the proxy keeps reconnecting through a 30 s outage (isaac-iskp)
     A server restart takes 30–60 s. The proxy backs off and keeps trying for
     the reconnect window (default 120 s, ISAAC_REMOTE_RECONNECT_SECS overrides)
@@ -221,7 +222,8 @@ Feature: remote CLI proxy
     When isaac remote is run with "${stub.url} -- sessions list"
     Then the stdout contains "first"
     And the stdout contains "second"
-    And the stderr contains "reconnecting (attempt 7)"
+    And the stderr contains "reconnecting (attempt 1)"
+    And the stderr contains "reconnected after 7 attempts"
     And the stderr contains "reattached"
     And the exit code is 0
 

@@ -18,7 +18,7 @@ Feature: remote CLI integration
 
   Scenario: the server rejects a remote command without a valid token
     Given config:
-      | http.host       | 0.0.0.0   |
+      | http.host       | 127.0.0.1 |
       | http.port         | 0         |
       | http.auth.token | secret123 |
     And the Isaac server is started
@@ -29,7 +29,7 @@ Feature: remote CLI integration
 
   Scenario: a valid token authenticates the remote command
     Given config:
-      | http.host       | 0.0.0.0   |
+      | http.host       | 127.0.0.1 |
       | http.port         | 0         |
       | http.auth.token | secret123 |
     And the Isaac server is started
