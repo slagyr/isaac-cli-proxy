@@ -173,8 +173,12 @@ against the configured target.
 
 **What it is.** Once a command starts, its `stream-id` survives a dropped
 socket. On a drop the proxy keeps local stdio open, prints status to
-**stderr only** (`isaac remote: reconnecting (attempt N)…`), and retries
-with exponential backoff (0.25s, 0.5, 1, 2, 4, then a 5s cap) for a
+**stderr only** (`isaac remote: reconnecting (attempt N)…` for the first
+attempt, then at most one such line every 2 s, and a closing `isaac remote:
+reconnected after N attempts in X s` once it gets through), and retries
+every 250 ms while the server still holds the stream (the `grace-ms` from
+`start-ack`, replaced by the one in each `attach-ack`), then with
+exponential backoff (0.25s, 0.5, 1, 2, 4, then a 5s cap) for a
 **120-second** window by default — long enough to ride out a typical server
 restart, not a snap timeout after a few sub-second tries. Set
 `ISAAC_REMOTE_RECONNECT_SECS` to change that window; it's a process
@@ -192,7 +196,7 @@ it forwarded and replays those two lines after a fresh start, swallowing
 the duplicate JSON-RPC responses so the ACP client on the other end of
 local stdio sees exactly one response to each, never a repeat. If the
 reconnect window elapses with no success, the proxy gives up and exits `1`,
-reporting how long it tried.
+reporting how long it tried and how many attempts it made.
 
 **How to change it.** `ISAAC_REMOTE_RECONNECT_SECS=<n>` before invoking
 `isaac remote`. There is no `config:` path — reconnect behavior is a

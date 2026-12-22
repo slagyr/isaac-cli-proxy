@@ -18,19 +18,37 @@
 (def DEFAULT-RECONNECT-WINDOW-SECS 120)
 (def RECONNECT-INITIAL-DELAY-MS 250)
 (def RECONNECT-MAX-DELAY-MS 5000)
+(def FAST-RETRY-MS
+  "While the server still holds the detached stream, retry this often, so a
+   reattach lands within this long of the link coming back."
+  250)
+(def DEFAULT-SERVER-GRACE-MS
+  "The grace window of a cli-server that does not advertise one in start-ack
+   (129e4dc and earlier hardcode 2000)."
+  2000)
+
+(def RECONNECT-LOG-INTERVAL-MS
+  "After the first attempt, print at most one reconnecting line this often; a
+   250 ms fast retry against a down server would otherwise print four a second."
+  2000)
+
+(def ^:dynamic *attach-quiet-ms*
+  "How long a reattach waits for the server's first frame. cli-server answers an
+   attach at once: attach-ack (or the replayed buffer) on success, an
+   unknown-stream error otherwise. A server that predates attach-ack sends
+   nothing on success when nothing was buffered, so silence this long means the
+   attach worked and held lines can go."
+  1000)
 
 (defn- bearer-headers [token]
   (when (seq token)
     {"Authorization" (str "Bearer " token)}))
 
 (defn- render-frame! [frame]
-  (case (:type frame)
-    "stdout" (do (print (protocol/b64-decode (:data frame)))
-                 (flush))
-    "stderr" (binding [*out* *err*]
-               (print (protocol/b64-decode (:data frame)))
-               (flush))
-    nil))
+  (when (= "stderr" (:type frame))
+    (binding [*out* *err*]
+      (print (protocol/b64-decode (:data frame)))
+      (flush))))
 
 (defn- status-line! [text]
   (binding [*out* *err*]
@@ -73,20 +91,85 @@
                :session-id (or (session-id-from parsed) (:session-id @acp*)))
 
         (= "session/prompt" method)
-        (swap! acp* assoc :in-flight-prompt-id (acp-id parsed))))))
+        (swap! acp* update :in-flight-prompt-ids (fnil conj #{}) (acp-id parsed))))))
+
+(defn- forget-outbound-prompt! [acp* text]
+  (when-let [id (acp-id (parse-json-line text))]
+    (swap! acp* update :in-flight-prompt-ids disj id)))
 
 (defn- record-acp-inbound! [acp* text]
-  (when-let [parsed (parse-json-line text)]
+  (doseq [line (str/split-lines text)
+          :let [parsed (parse-json-line line)]
+          :when (map? parsed)]
     (when-let [sid (session-id-from parsed)]
-      (swap! acp* assoc :session-id sid))))
+      (swap! acp* assoc :session-id sid))
+    (when (and (contains? parsed :id) (not (:method parsed)))
+      (swap! acp* update :in-flight-prompt-ids disj (:id parsed)))))
 
-(defn- swallow-replayed-response? [acp* frame]
-  (when (and (= "stdout" (:type frame))
-             (pos? (or (:swallow-remaining @acp*) 0)))
-    (swap! acp* update :swallow-remaining dec)
-    true))
+(defn- response-id [line]
+  (let [parsed (parse-json-line line)]
+    (when (and (map? parsed) (contains? parsed :id) (not (:method parsed)))
+      (:id parsed))))
 
-(defn- pump-stdin! [conn* acp*]
+(defn- strip-replayed-output
+  "After a fresh start the proxy replays initialize + session/load. Until their
+   responses arrive, every stdout line is replay output (the load streams the
+   whole transcript first), so drop whole lines up to and including the last
+   replayed response. Frames are byte chunks: hold a partial line until it ends.
+   Returns the text to pass on, or nil."
+  [acp* text]
+  (if (empty? (:replay-ids @acp*))
+    text
+    (loop [buf (str (:replay-buffer @acp*) text)]
+      (let [nl   (str/index-of buf "\n")
+            line (if nl (subs buf 0 nl) (when (map? (parse-json-line buf)) buf))]
+        (cond
+          (empty? (:replay-ids @acp*)) (do (swap! acp* assoc :replay-buffer "") (not-empty buf))
+          (nil? line)                  (do (swap! acp* assoc :replay-buffer buf) nil)
+          :else                        (do (swap! acp* update :replay-ids disj (response-id line))
+                                           (recur (if nl (subs buf (inc nl)) ""))))))))
+
+(defn- send-stdin! [conn acp* entry]
+  (if (= :close entry)
+    (ws/ws-send! conn (protocol/encode-frame protocol/stdin-close-frame))
+    (let [line (str/trim-newline entry)]
+      (record-acp-outbound! acp* line)
+      (try
+        (ws/ws-send! conn (protocol/encode-frame (protocol/stdin-frame entry)))
+        (catch Exception e
+          (forget-outbound-prompt! acp* line)
+          (throw e))))))
+
+(defn- send-or-hold!
+  "Send `entries` in order on `conn`. On the first failure the rest are held
+   and the outbox is marked down; they go out when the connection is back."
+  [outbox* conn acp* entries]
+  (loop [[entry & more :as entries] entries]
+    (if (empty? entries)
+      (swap! outbox* assoc :down? false :held [])
+      (if (try (send-stdin! conn acp* entry) true
+               (catch Exception e
+                 (log/warn :stdin-pump/send-failed :error (.getMessage e))
+                 false))
+        (recur more)
+        (swap! outbox* assoc :down? true :held (vec entries))))))
+
+(defn- offer-stdin! [conn* outbox* acp* entry]
+  (locking outbox*
+    (if (:down? @outbox*)
+      (swap! outbox* update :held conj entry)
+      (send-or-hold! outbox* @conn* acp* [entry]))))
+
+(defn- connection-lost! [outbox*]
+  (locking outbox*
+    (swap! outbox* assoc :down? true)))
+
+(defn- connection-restored! [conn* outbox* acp* conn]
+  (locking outbox*
+    (reset! conn* conn)
+    (send-or-hold! outbox* conn acp* (:held @outbox*))))
+
+(defn- pump-stdin! [conn* outbox* acp*]
   (future
     (try
       (let [in     (host/in)
@@ -95,13 +178,9 @@
                      (BufferedReader. in))]
         (loop []
           (when-let [line (.readLine reader)]
-            (let [text (str line "\n")]
-              (record-acp-outbound! acp* (str/trim-newline line))
-              (when-let [conn @conn*]
-                (ws/ws-send! conn (protocol/encode-frame (protocol/stdin-frame text)))))
+            (offer-stdin! conn* outbox* acp* (str line "\n"))
             (recur))))
-      (when-let [conn @conn*]
-        (ws/ws-send! conn (protocol/encode-frame protocol/stdin-close-frame)))
+      (offer-stdin! conn* outbox* acp* :close)
       (catch Exception e
         (when-not (instance? InterruptedException e)
           (log/error :stdin-pump/error :throwable e))))))
@@ -130,8 +209,9 @@
 (defn- connect! [factory url token]
   (factory url {:headers (bearer-headers token)}))
 
-(defn- first-frame! [conn]
-  (some-> (ws/ws-receive! conn) protocol/parse-frame))
+(defn- first-frame!
+  ([conn] (some-> (ws/ws-receive! conn) protocol/parse-frame))
+  ([conn timeout-ms] (some-> (ws/ws-receive! conn timeout-ms) protocol/parse-frame)))
 
 (defn- send-start! [conn argv cwd]
   (let [stdout-tty (boolean (*stdout-tty?*))]
@@ -145,7 +225,8 @@
         first-frame (first-frame! conn)]
     {:conn          conn
      :initial-frame (when-not (= "start-ack" (:type first-frame)) first-frame)
-     :stream-id     (:stream-id first-frame)}))
+     :stream-id     (:stream-id first-frame)
+     :grace-ms      (:grace-ms first-frame)}))
 
 (defn- attach-connection! [factory url token stream-id]
   (let [conn (connect! factory url token)]
@@ -161,6 +242,9 @@
 (defn -next-delay-ms [attempt]
   (min RECONNECT-MAX-DELAY-MS
        (long (* RECONNECT-INITIAL-DELAY-MS (Math/pow 2 (dec attempt))))))
+
+(defn- grace-left? [elapsed-ms grace-ms]
+  (< elapsed-ms (or grace-ms DEFAULT-SERVER-GRACE-MS)))
 
 (defn- unknown-stream-error? [frame]
   (and (= "error" (:type frame))
@@ -184,29 +268,57 @@
                     load-line (conj load-line))]
     (doseq [line lines]
       (ws/ws-send! conn (protocol/encode-frame (protocol/stdin-frame (str (str/trim-newline line) "\n")))))
-    (swap! acp* assoc :swallow-remaining (count lines))))
+    (swap! acp* assoc :replay-ids (set (keep (comp acp-id parse-json-line) lines)) :replay-buffer "")))
 
-(defn- synthesize-in-flight-prompt! [acp*]
-  (when-let [prompt-id (:in-flight-prompt-id @acp*)]
-    (print (json/generate-string {:jsonrpc "2.0"
-                                  :id      prompt-id
-                                  :result  {:stopReason "end_turn"}}))
+(def LOST-PROMPT-MESSAGE
+  "isaac remote: the server restarted before answering this prompt; it was not completed")
+
+(defn- fail-in-flight-prompts! [acp*]
+  (doseq [prompt-id (sort-by str (:in-flight-prompt-ids @acp*))]
+    (println (json/generate-string {:jsonrpc "2.0"
+                                    :id      prompt-id
+                                    :error   {:code -32603 :message LOST-PROMPT-MESSAGE}})))
+  (flush)
+  (swap! acp* dissoc :in-flight-prompt-ids))
+
+(def GAVE-UP-MESSAGE
+  "isaac remote: could not reconnect to the server; this request was not completed")
+
+(defn- held-request-ids [held]
+  (keep #(when (string? %)
+           (let [parsed (parse-json-line (str/trim-newline %))]
+             (when (and (map? parsed) (:method parsed) (contains? parsed :id))
+               (:id parsed))))
+        held))
+
+(defn- fail-pending-requests!
+  "The proxy is giving up. Every request the server took but never answered and
+   every request still held gets a JSON-RPC error, one per line, so the client
+   does not have to infer failure from EOF. Notifications get nothing."
+  [outbox* acp*]
+  (locking outbox*
+    (doseq [id (distinct (concat (sort-by str (:in-flight-prompt-ids @acp*))
+                                 (held-request-ids (:held @outbox*))))]
+      (println (json/generate-string {:jsonrpc "2.0"
+                                      :id      id
+                                      :error   {:code -32603 :message GAVE-UP-MESSAGE}})))
     (flush)
-    (swap! acp* dissoc :in-flight-prompt-id)))
+    (swap! outbox* assoc :held [])
+    (swap! acp* dissoc :in-flight-prompt-ids)))
 
 (defn- start-fresh! [factory url argv token cwd acp*]
-  (let [{:keys [conn initial-frame stream-id]} (start-connection! factory url argv token cwd)]
+  (let [{:keys [conn] :as started} (start-connection! factory url argv token cwd)]
     (when (acp-command? argv)
       (replay-acp-handshake! conn acp*)
-      (synthesize-in-flight-prompt! acp*))
+      (fail-in-flight-prompts! acp*))
     (status-line! "isaac remote: restarted")
-    {:conn conn :initial-frame initial-frame :stream-id stream-id}))
+    started))
 
 (defn- try-reconnect-once! [factory url token stream-id argv cwd acp*]
   (try
     (if (seq stream-id)
       (let [conn  (attach-connection! factory url token stream-id)
-            frame (first-frame! conn)]
+            frame (first-frame! conn *attach-quiet-ms*)]
         (cond
           (unknown-stream-error? frame)
           (do
@@ -219,35 +331,54 @@
             {:conn          conn
              :initial-frame (when-not (= "start-ack" (:type frame)) frame)
              :stream-id     stream-id
+             :grace-ms      (when (= "attach-ack" (:type frame)) (:grace-ms frame))
              :status        :reattached})))
       (assoc (start-fresh! factory url argv token cwd acp*) :status :restarted))
     (catch Exception _
       nil)))
 
-(defn- reconnect-give-up! []
+(defn- reconnect-give-up! [attempts]
   (status-line! (str "isaac remote: could not reconnect within "
-                     (long (/ (-reconnect-window-ms) 1000)) "s"))
+                     (long (/ (-reconnect-window-ms) 1000)) "s (" attempts " attempts)"))
   nil)
 
-(defn- reconnect! [factory url token stream-id argv cwd acp*]
+(defn- reconnected! [attempts elapsed-ms]
+  (when (> attempts 1)
+    (status-line! (format "isaac remote: reconnected after %d attempts in %.1f s" attempts (/ elapsed-ms 1000.0)))))
+
+(defn- log-attempt? [attempt logged-at now]
+  (or (= 1 attempt) (>= (- now logged-at) RECONNECT-LOG-INTERVAL-MS)))
+
+(defn- reconnect!
+  "Retry every FAST-RETRY-MS while the server's grace window (from start-ack)
+   lasts, so a reattach is never late; after it, back off from the start."
+  [factory url token stream-id grace-ms argv cwd acp*]
   (let [window-ms (-reconnect-window-ms)
         started   (*now-ms*)]
-    (loop [attempt 1]
+    (loop [attempt   1
+           backoff   0
+           logged-at started]
       (if (>= (- (*now-ms*) started) window-ms)
-        (reconnect-give-up!)
-        (do
-          (status-line! (str "isaac remote: reconnecting (attempt " attempt ")…"))
+        (reconnect-give-up! (dec attempt))
+        (let [now       (*now-ms*)
+              log?      (log-attempt? attempt logged-at now)
+              logged-at (if log? now logged-at)]
+          (when log?
+            (status-line! (str "isaac remote: reconnecting (attempt " attempt ")…")))
           (if-let [result (try-reconnect-once! factory url token stream-id argv cwd acp*)]
-            result
+            (do (reconnected! attempt (- (*now-ms*) started))
+                result)
             (let [elapsed   (- (*now-ms*) started)
                   remaining (max 0 (- window-ms elapsed))
-                  delay-ms  (-next-delay-ms attempt)
+                  fast?     (grace-left? elapsed grace-ms)
+                  backoff   (if fast? backoff (inc backoff))
+                  delay-ms  (if fast? FAST-RETRY-MS (-next-delay-ms backoff))
                   sleep-ms  (min delay-ms remaining)]
               (when (pos? sleep-ms)
                 (*sleep-fn* sleep-ms))
               (if (>= (- (*now-ms*) started) window-ms)
-                (reconnect-give-up!)
-                (recur (inc attempt))))))))))
+                (reconnect-give-up! attempt)
+                (recur (inc attempt) backoff logged-at)))))))))
 
 (defn- handle-frame! [frame stdin-fut acp*]
   (cond
@@ -264,38 +395,45 @@
       (future-cancel stdin-fut)
       {:done? true :code (long (or (:code frame) 0))})
 
-    :else
-    (if (swallow-replayed-response? acp* frame)
-      {:done? false}
-      (do
-        (when (= "stdout" (:type frame))
-          (record-acp-inbound! acp* (protocol/b64-decode (:data frame))))
-        (render-frame! frame)
-        {:done? false}))))
+    (= "stdout" (:type frame))
+    (do
+      (when-let [text (strip-replayed-output acp* (protocol/b64-decode (:data frame)))]
+        (record-acp-inbound! acp* text)
+        (print text)
+        (flush))
+      {:done? false})
 
-(defn- apply-fresh-start! [factory conn* url argv token cwd acp* stdin-fut]
+    :else
+    (do
+      (render-frame! frame)
+      {:done? false})))
+
+(defn- apply-fresh-start! [factory conn* outbox* url argv token cwd acp* stdin-fut]
+  (connection-lost! outbox*)
   (if-let [fresh (try
                    (start-fresh! factory url argv token cwd acp*)
                    (catch Exception _ nil))]
     (do
-      (reset! conn* (:conn fresh))
-      {:pending (:initial-frame fresh) :stream-id (:stream-id fresh)})
+      (connection-restored! conn* outbox* acp* (:conn fresh))
+      {:pending (:initial-frame fresh) :stream-id (:stream-id fresh) :grace-ms (:grace-ms fresh)})
     (do
+      (fail-pending-requests! outbox* acp*)
       (future-cancel stdin-fut)
       {:code 1})))
 
-(defn- await-exit-code! [factory {:keys [conn* initial-frame url token stream-id argv cwd acp*]} stdin-fut]
+(defn- await-exit-code! [factory {:keys [conn* outbox* initial-frame url token stream-id grace-ms argv cwd acp*]} stdin-fut]
   (loop [pending-frame initial-frame
-         stream-id     stream-id]
+         stream-id     stream-id
+         grace-ms      grace-ms]
     (if pending-frame
       (let [{:keys [done? code unknown-stream?]} (handle-frame! pending-frame stdin-fut acp*)]
         (cond
           done?           code
-          unknown-stream? (let [next (apply-fresh-start! factory conn* url argv token cwd acp* stdin-fut)]
+          unknown-stream? (let [next (apply-fresh-start! factory conn* outbox* url argv token cwd acp* stdin-fut)]
                             (if (:code next)
                               (:code next)
-                              (recur (:pending next) (:stream-id next))))
-          :else           (recur nil stream-id)))
+                              (recur (:pending next) (:stream-id next) (:grace-ms next))))
+          :else           (recur nil stream-id grace-ms)))
       (let [raw   (ws/ws-receive! @conn*)
             frame (some-> raw protocol/parse-frame)]
         (cond
@@ -303,18 +441,22 @@
           (let [{:keys [done? code unknown-stream?]} (handle-frame! frame stdin-fut acp*)]
             (cond
               done?           code
-              unknown-stream? (let [next (apply-fresh-start! factory conn* url argv token cwd acp* stdin-fut)]
+              unknown-stream? (let [next (apply-fresh-start! factory conn* outbox* url argv token cwd acp* stdin-fut)]
                                 (if (:code next)
                                   (:code next)
-                                  (recur (:pending next) (:stream-id next))))
-              :else           (recur nil stream-id)))
+                                  (recur (:pending next) (:stream-id next) (:grace-ms next))))
+              :else           (recur nil stream-id grace-ms)))
 
           :else
-          (if-let [result (reconnect! factory url token stream-id argv cwd acp*)]
+          (if-let [result (do (connection-lost! outbox*)
+                              (reconnect! factory url token stream-id grace-ms argv cwd acp*))]
             (do
-              (reset! conn* (:conn result))
-              (recur (:initial-frame result) (or (:stream-id result) stream-id)))
+              (connection-restored! conn* outbox* acp* (:conn result))
+              (recur (:initial-frame result)
+                     (or (:stream-id result) stream-id)
+                     (if (= :restarted (:status result)) (:grace-ms result) (or (:grace-ms result) grace-ms))))
             (do
+              (fail-pending-requests! outbox* acp*)
               (future-cancel stdin-fut)
               1)))))))
 
@@ -327,12 +469,15 @@
     (let [factory   (or connection-factory *connection-factory* ws/connect!)
           started   (start-connection! factory url argv token cwd)
           conn*     (atom (:conn started))
+          outbox*   (atom {:down? false :held []})
           acp*      (atom {})
-          stdin-fut (pump-stdin! conn* acp*)]
+          stdin-fut (pump-stdin! conn* outbox* acp*)]
       (try
         (await-exit-code! factory {:conn*         conn*
+                                   :outbox*       outbox*
                                    :initial-frame (:initial-frame started)
                                    :stream-id     (:stream-id started)
+                                   :grace-ms      (:grace-ms started)
                                    :token         token
                                    :url           url
                                    :argv          argv

@@ -14,7 +14,6 @@ Feature: an acp remote keeps every prompt across a server restart
     And an acp remote is running against the restartable stub
     And the acp handshake has completed for session "S"
 
-  @wip
   Scenario: a prompt written during the reconnect reaches the restarted server
     When the stub server dies
     And the proxy logs "reconnecting (attempt 1)"
@@ -23,7 +22,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the restarted stub receives initialize, session/load "S", then prompt 3
     And the client receives exactly one response for prompt 3, the server's own
 
-  @wip
   Scenario: a prompt written during a socket drop reaches the live server as soon as it acks the attach
     The server stays up and still holds stream "s-1" in its grace window, so
     the proxy reattaches. The command prints nothing, so only the attach-ack
@@ -35,7 +33,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the live stub receives prompt 3 before the command prints anything
     And the client receives exactly one response for prompt 3, the server's own
 
-  @wip
   Scenario: a server that predates attach-ack still gets the held prompt after a quiet attach
     No frame and no error within the quiet interval means the attach worked.
     When the network between the proxy and the stub drops
@@ -45,7 +42,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the live stub receives prompt 3 before the command prints anything
     And the client receives exactly one response for prompt 3, the server's own
 
-  @wip
   Scenario: giving up answers every pending request with an error before the remote exits
     When the client writes prompt 3 on session "S"
     And the stub receives prompt 3
@@ -57,7 +53,6 @@ Feature: an acp remote keeps every prompt across a server restart
     And the client receives one error response for prompt 3 mentioning "could not reconnect"
     And the client receives one error response for prompt 4 mentioning "could not reconnect"
 
-  @wip
   Scenario: a send into a socket that is already dead does not stop the pump
     When the stub server's sockets die before the proxy sees the close
     And the client writes prompt 3 on session "S"
@@ -66,7 +61,6 @@ Feature: an acp remote keeps every prompt across a server restart
     And the client writes prompt 4 on session "S"
     And the restarted stub receives prompt 4
 
-  @wip
   Scenario: a half-open socket that swallows sends does not lose the prompt
     Given the stub's dead sockets swallow sends without an error
     When the stub server dies
@@ -75,13 +69,11 @@ Feature: an acp remote keeps every prompt across a server restart
     And the stub server comes back without stream "s-1"
     Then the restarted stub receives prompt 3
 
-  @wip
   Scenario: a prompt written while the proxy starts fresh is held for the new stream
     When the stub sends an "unknown stream s-1" error on the live socket
     And the client writes prompt 3 while the proxy is opening the new socket
     Then the new stub stream receives prompt 3 after the replayed handshake
 
-  @wip
   Scenario: prompts the old server took but never answered fail loudly
     When the client writes prompt 3 on session "S"
     And the client writes prompt 5 on session "T"
@@ -92,14 +84,12 @@ Feature: an acp remote keeps every prompt across a server restart
     And no response for prompt 3 or 5 is an end_turn
     And every response is on its own line
 
-  @wip
   Scenario: a finished prompt is not answered again after a restart
     When the client writes prompt 3 on session "S"
     And the stub answers prompt 3 with end_turn in the same frame as a session/update
     And the stub server dies and comes back without stream "s-1"
     Then the client has received exactly one response for prompt 3
 
-  @wip
   Scenario: the replayed session/load history never reaches the client
     When the stub server dies
     And the client writes prompt 3 on session "S"
@@ -109,7 +99,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the only session/update text the client receives after the restart is "aftersbx1"
     And the client receives no response to the replayed initialize or session/load
 
-  @wip
   Scenario: a prompt flushed after a quiet attach fails loudly when the unknown-stream error comes late
     The quiet interval guessed wrong: the server had forgotten the stream. The
     prompt is answered with an error, never left hanging.
@@ -122,7 +111,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the client receives an error response for prompt 3 mentioning "restart"
     And every response is on its own line
 
-  @wip
   Scenario: COMPAT the attach-ack never reaches the client and the replayed buffer follows it in order
     When the network between the proxy and the stub drops
     And the proxy logs "reconnecting (attempt 1)"
@@ -131,7 +119,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the live stub receives prompt 3 before the command prints anything
     And the client sees the buffered update once, before the answer to prompt 3, and never an attach-ack
 
-  @wip
   Scenario: COMPAT a server without attach-ack that replays a buffer still gets the held prompt
     When the network between the proxy and the stub drops
     And the proxy logs "reconnecting (attempt 1)"
@@ -140,7 +127,6 @@ Feature: an acp remote keeps every prompt across a server restart
     Then the live stub receives prompt 3 before the command prints anything
     And the client sees the buffered update once, before the answer to prompt 3, and never an attach-ack
 
-  @wip
   Scenario: giving up after a failed fresh start answers the unanswered prompt with an error
     When the client writes prompt 3 on session "S"
     And the stub receives prompt 3

@@ -204,7 +204,6 @@ Feature: remote CLI proxy
     And the stderr contains "reattached"
     And the exit code is 0
 
-  @wip
   Scenario: the proxy keeps reconnecting through a 30 s outage (isaac-iskp)
     A server restart takes 30–60 s. The proxy backs off and keeps trying for
     the reconnect window (default 120 s, ISAAC_REMOTE_RECONNECT_SECS overrides)
